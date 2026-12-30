@@ -57,6 +57,19 @@
 #ifdef MAJOR_IN_SYSMACROS
 #include <sys/sysmacros.h>
 #endif
+#if defined(__redox__)
+// From musl sys/sysmacros.h
+#define major(x) \
+	((unsigned)( (((x)>>31>>1) & 0xfffff000) | (((x)>>8) & 0x00000fff) ))
+#define minor(x) \
+	((unsigned)( (((x)>>12) & 0xffffff00) | ((x) & 0x000000ff) ))
+
+#define makedev(x,y) ( \
+        (((x)&0xfffff000ULL) << 32) | \
+	(((x)&0x00000fffULL) << 8) | \
+        (((y)&0xffffff00ULL) << 12) | \
+	(((y)&0x000000ffULL)) )
+#endif
 #if HAVE_SYS_SYSCTL_H
 #include <sys/sysctl.h>
 #endif
@@ -304,9 +317,14 @@ drmGetFormatModifierNameFromArm(uint64_t modifier)
     char *modifier_name = NULL;
     bool result = false;
 
+#if defined(__redox__)
+    fprintf(stderr, "open_memstream not available on Redox\n");
+    return NULL;
+#else
     fp = open_memstream(&modifier_name, &size);
     if (!fp)
         return NULL;
+#endif
 
     switch (type) {
     case DRM_FORMAT_MOD_ARM_TYPE_AFBC:
@@ -409,9 +427,14 @@ drmGetFormatModifierNameFromAmd(uint64_t modifier)
     char *mod_amd = NULL;
     size_t size = 0;
 
+#if defined(__redox__)
+    fprintf(stderr, "open_memstream not available on Redox\n");
+    return NULL;
+#else
     fp = open_memstream(&mod_amd, &size);
     if (!fp)
         return NULL;
+#endif
 
     switch (tile_version) {
     case AMD_FMT_MOD_TILE_VER_GFX9:
@@ -3634,7 +3657,7 @@ static int drmParseSubsystemType(int maj, int min)
             return DRM_BUS_VIRTIO;
      }
     return subsystem_type;
-#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__FreeBSD__)
+#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__redox__)
     return DRM_BUS_PCI;
 #else
 #warning "Missing implementation of drmParseSubsystemType"
@@ -3717,6 +3740,46 @@ static int get_sysctl_pci_bus_info(int maj, int min, drmPciBusInfoPtr info)
 }
 #endif
 
+#if defined(__redox__)
+/*
+ * Redox: render nodes are served by GPU daemons (i915d's
+ * /dev/dri/renderD128 -> /scheme/gpu.i915/renderD128). There is no sysfs or
+ * pciconf; ask the driver. relibc reports render nodes as character devices
+ * with makedev(226, N), so maj/min are meaningful for them.
+ */
+struct redox_i915_getparam { int param; int *value; };
+#define REDOX_I915_GETPARAM DRM_IOWR(DRM_COMMAND_BASE + 0x06, struct redox_i915_getparam)
+
+/* An open fd on the render node for maj/min if its driver is i915, or -1. */
+static int redox_open_i915(int maj, int min)
+{
+    char path[64];
+    drmVersionPtr v;
+    int fd, is_i915;
+
+    if (maj != DRM_MAJOR || min < 128)
+        return -1;
+    snprintf(path, sizeof(path), DRM_RENDER_DEV_NAME, DRM_DIR_NAME, min);
+    fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    v = drmGetVersion(fd);
+    is_i915 = v && v->name && strcmp(v->name, "i915") == 0;
+    drmFreeVersion(v);
+    if (!is_i915) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int redox_i915_param(int fd, int param, int *value)
+{
+    struct redox_i915_getparam gp = { param, value };
+    return drmIoctl(fd, REDOX_I915_GETPARAM, &gp);
+}
+#endif
+
 static int drmParsePciBusInfo(int maj, int min, drmPciBusInfoPtr info)
 {
 #ifdef __linux__
@@ -3768,6 +3831,16 @@ static int drmParsePciBusInfo(int maj, int min, drmPciBusInfoPtr info)
     return 0;
 #elif defined(__FreeBSD__)
     return get_sysctl_pci_bus_info(maj, min, info);
+#elif defined(__redox__)
+    int fd = redox_open_i915(maj, min);
+
+    memset(info, 0, sizeof(*info));
+    if (fd >= 0) {
+        /* Intel integrated graphics is always 0000:00:02.0. */
+        info->dev = 2;
+        close(fd);
+    }
+    return 0;
 #else
 #warning "Missing implementation of drmParsePciBusInfo"
     return -EINVAL;
@@ -3976,6 +4049,21 @@ static int drmParsePciDeviceInfo(int maj, int min,
     device->subdevice_id = results[0].pc_subdevice;
     device->revision_id = results[0].pc_revid;
 
+    return 0;
+#elif defined(__redox__)
+    int fd = redox_open_i915(maj, min);
+    int value = 0;
+
+    memset(device, 0, sizeof(*device));
+    if (fd < 0)
+        return 0;
+    device->vendor_id = 0x8086;
+    if (redox_i915_param(fd, 4 /* I915_PARAM_CHIPSET_ID */, &value) == 0)
+        device->device_id = value;
+    if ((flags & DRM_DEVICE_GET_PCI_REVISION) &&
+        redox_i915_param(fd, 32 /* I915_PARAM_REVISION */, &value) == 0)
+        device->revision_id = value;
+    close(fd);
     return 0;
 #else
 #warning "Missing implementation of drmParsePciDeviceInfo"
@@ -4488,8 +4576,11 @@ process_device(drmDevicePtr *device, const char *d_name,
     maj = major(sbuf.st_rdev);
     min = minor(sbuf.st_rdev);
 
+    // Doesn't work on Redox as /dev/dri/cardN is a symlink
+#ifndef __redox__
     if (!drmNodeIsDRM(maj, min) || !S_ISCHR(sbuf.st_mode))
         return -1;
+#endif
 
     subsystem_type = drmParseSubsystemType(maj, min);
     if (req_subsystem_type != -1 && req_subsystem_type != subsystem_type)
