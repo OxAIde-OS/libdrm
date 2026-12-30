@@ -4828,6 +4828,13 @@ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
     if (fstat(fd, &sbuf))
         return -errno;
 
+#ifdef __redox__
+    /* Redox: the KMS display file handed out by the input scheme is not a character device with a DRM
+     * dev number. The GPU is the render node 226:128, which carries the PCI identity (cosmic-comp KMS
+     * session: GBM/EGL on the display fd need the device info). */
+    if (!S_ISCHR(sbuf.st_mode) || major(sbuf.st_rdev) != DRM_MAJOR)
+        return drmGetDeviceFromDevId(makedev(DRM_MAJOR, 128), flags, device);
+#endif
     if (!S_ISCHR(sbuf.st_mode))
         return -EINVAL;
 
